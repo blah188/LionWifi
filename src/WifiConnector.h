@@ -102,6 +102,30 @@
 //                            association at a BSSID given through SetPreferredAp() —
 //                            always compiled, since an empty preference costs a few
 //                            bytes and behaves exactly like no feature at all.
+//   LIONWIFI_PREF_RETURN_MIN Go back to the preferred point after drifting off it:
+//                            every N minutes (default 60, 0 = compiled out) a node that
+//                            sits on ANOTHER point of the preferred network scans the air,
+//                            and if the preferred point is heard, re-associates to it.
+//                            WHY: the preference is applied only at association, and a
+//                            node leaves its point two ordinary ways — the point was not
+//                            there when it connected (one failed attempt disarms it), or
+//                            the SDK roamed silently ("GARP: AP CHANGED"). Either way the
+//                            link works, so no reconnect ever happens to bring it back;
+//                            before this, only the "return" link on /aps did.
+//                            On by default because pinning a point already says "I want
+//                            to be there"; with nothing pinned, or while sitting on the
+//                            pinned point, the check is one comparison and stays silent.
+//                            The scan is asynchronous and filtered (ESP32: by BSSID;
+//                            ESP8266: by SSID, the core offers nothing finer): the link
+//                            stays up, but the radio leaves its channel for the sweep
+//                            (~1.5-2 s), so traffic is delayed meanwhile. No RSSI
+//                            threshold on purpose — "heard" is enough: a point is pinned
+//                            by hand precisely because loud is not the same as fast.
+//                            Every check that gets as far as a scan is logged, the
+//                            unsuccessful ones too — hourly is rare, and the line is the
+//                            proof the watch is alive. Skipped while an HTTP OTA runs.
+//                            Needs the preferred-AP storage (gone with
+//                            LIONWIFI_NO_PREFERRED_AP).
 //   LIONWIFI_AP_NAMES        Human labels for access points, shown next to the BSSID
 //                            (never instead of it) on /aps, in the status line and in
 //                            the connect/roam log lines. ONE string, one build flag:
@@ -526,6 +550,15 @@ extern "C"
 #define LIONWIFI_PREFERRED_AP_FILE "/wifi_ap.cfg"
 #endif
 
+// Return to the preferred point after drifting off it — see the flag list at the top.
+// Rides on the deferred re-association (_reconnectAt), which only exists with storage.
+#ifndef LIONWIFI_PREF_RETURN_MIN
+#define LIONWIFI_PREF_RETURN_MIN 60
+#endif
+#if LIONWIFI_PREF_RETURN_MIN > 0 && !defined(LIONWIFI_NO_PREFERRED_AP)
+#define LIONWIFI_PREF_RETURN
+#endif
+
 // Clock-jump watch: how many seconds the wall clock may disagree with uptime before it is
 // reported. 0 compiles the whole thing out.
 //
@@ -688,6 +721,14 @@ private:
     // grace period has let the answer out. 0 = nothing pending.
     uint32_t _reconnectAt = 0;
 #endif
+#ifdef LIONWIFI_PREF_RETURN
+    // Start of the current check period; reset on every successful connect, so the first
+    // check comes a full period after association, not right after boot.
+    uint32_t _prefCheckAt = 0;
+    // The scan now running is ours. /aps uses the same scan slot: without this we could
+    // not tell our results from the page's, nor leave the page's alone.
+    bool _prefScanOurs = false;
+#endif
     MyOta *_myOta = nullptr;
     Array<String *> _ssids, _passwords;
     int _curApIdx = 0;
@@ -811,6 +852,138 @@ private:
         else if (changed)
             Logger.Log_P(ILogger::LvlInfo, PSTR("GARP: AP CHANGED to %s%s ch %d, RSSI %d"),
                          mac, nm, (int)channel, (int)WiFi.RSSI());
+    }
+#endif
+
+#ifdef LIONWIFI_PREF_RETURN
+    // Connected to the preferred network, but not to the preferred point.
+    bool PrefDrifted()
+    {
+        if (!_connected || !_prefStored || _prefSsid != *_ssids[_curApIdx])
+            return false;
+        const uint8_t *cur = WiFi.BSSID();
+        return cur && memcmp(cur, _prefBssid, 6) != 0;
+    }
+
+    // "<mac> (<name>)" of the point we are on now, for the log lines below.
+    void CurrentApText(char *out, size_t outLen)
+    {
+        const uint8_t *cur = WiFi.BSSID();
+        if (!cur)
+        {
+            snprintf_P(out, outLen, PSTR("?"));
+            return;
+        }
+        char mac[18], nm[26];
+        FormatBssid(cur, mac);
+        ApNameSuffix(cur, nm, sizeof(nm));
+        snprintf_P(out, outLen, PSTR("%s%s"), mac, nm);
+    }
+
+    // The return-to-preferred watch, one step per Loop() pass. Two halves: a check that
+    // starts an asynchronous scan once a period, and, on later passes, the reading of
+    // that scan. The re-association itself is NOT done here: setting _reconnectAt hands
+    // it to the very path the "return" link on /aps uses, disconnect callback included.
+    void PrefReturnTick()
+    {
+        char pref[18], prefNm[26], cur[48];
+
+        if (_prefScanOurs)
+        {
+            int found = WiFi.scanComplete();
+            if (found == WIFI_SCAN_RUNNING)
+                return;
+            _prefScanOurs = false;
+            FormatBssid(_prefBssid, pref);
+            ApNameSuffix(_prefBssid, prefNm, sizeof(prefNm));
+            if (found < 0)
+            {
+                // Failed, or /aps rendered and freed our results before we got to them —
+                // they share one slot. Either way: nothing to judge by, try next period.
+                Logger.Log_P(ILogger::LvlWarning, PSTR("Preferred AP %s%s check: scan gave no result (%d)"),
+                             pref, prefNm, found);
+                return;
+            }
+            // The link may have moved during the sweep (dropped, or roamed back on its
+            // own); acting on a stale picture would tear down a link that is now fine.
+            if (!PrefDrifted())
+            {
+                WiFi.scanDelete();
+                Logger.Log_P(ILogger::LvlInfo, PSTR("Preferred AP %s%s check dropped: link changed during the scan"),
+                             pref, prefNm);
+                return;
+            }
+            // ESP32 filtered by BSSID already (0 or 1 entry); the ESP8266 core filters by
+            // SSID only, so its 2-3 entries are searched here.
+            bool heard = false;
+            int32_t rssi = 0;
+            for (int i = 0; i < found; i++)
+            {
+                const uint8_t *b = WiFi.BSSID(i);
+                if (b && memcmp(b, _prefBssid, 6) == 0)
+                {
+                    heard = true;
+                    rssi = WiFi.RSSI(i);
+                    break;
+                }
+            }
+            WiFi.scanDelete(); // the SDK keeps the list until told; this heap is not spare
+            CurrentApText(cur, sizeof(cur));
+            if (heard)
+            {
+                Logger.Log_P(ILogger::LvlInfo, PSTR("Preferred AP %s%s is back (RSSI %d), leaving %s"),
+                             pref, prefNm, (int)rssi, cur);
+                _prefArmed = true; // re-armed by the last connect anyway; explicit is cheaper to read
+                _reconnectAt = millis();
+            }
+            else
+                Logger.Log_P(ILogger::LvlInfo, PSTR("Preferred AP %s%s not in the air, staying on %s"),
+                             pref, prefNm, cur);
+            return;
+        }
+
+        if (!_connected || (uint32_t)(millis() - _prefCheckAt) < LIONWIFI_PREF_RETURN_MIN * 60000UL)
+            return;
+        _prefCheckAt = millis();
+        if (!PrefDrifted() || _reconnectAt)
+            return; // on our point, nothing pinned, or a move already under way: silent
+
+        FormatBssid(_prefBssid, pref);
+        ApNameSuffix(_prefBssid, prefNm, sizeof(prefNm));
+#ifdef LIONWIFI_HTTP_OTA
+        // A firmware upload spans many passes; dropping the link under it would kill it.
+        if (Update.isRunning())
+        {
+            Logger.Log_P(ILogger::LvlInfo, PSTR("Preferred AP %s%s check skipped: OTA running"), pref, prefNm);
+            return;
+        }
+#endif
+        // The scan slot is shared with /aps. A sweep in progress belongs to somebody looking
+        // at the page: leave it, try next period. Finished results, though, are dropped:
+        // they are leftovers nobody came back for (an /aps tab closed mid-scan), and
+        // keeping them would read as "busy" every period forever. If the page IS still
+        // open, it finds no results on its next reload and simply scans again.
+        int pending = WiFi.scanComplete();
+        if (pending == WIFI_SCAN_RUNNING)
+        {
+            Logger.Log_P(ILogger::LvlInfo, PSTR("Preferred AP %s%s check skipped: scan busy"), pref, prefNm);
+            return;
+        }
+        if (pending >= 0)
+            WiFi.scanDelete();
+#ifdef ESP32
+        // 120 ms per channel instead of the core's 300: the IDF's own active-scan default,
+        // plenty for a probe response, and it keeps us off our channel for less time.
+        int r = WiFi.scanNetworks(true, false, false, 120, 0, _prefSsid.c_str(), _prefBssid);
+#else
+        int r = WiFi.scanNetworks(true, false, 0, (uint8 *)_prefSsid.c_str());
+#endif
+        if (r != WIFI_SCAN_RUNNING)
+        {
+            Logger.Log_P(ILogger::LvlWarning, PSTR("Preferred AP %s%s check: scan refused (%d)"), pref, prefNm, r);
+            return;
+        }
+        _prefScanOurs = true;
     }
 #endif
 
@@ -1986,14 +2159,15 @@ private:
 
         // A freshly chosen access point: re-associate now, so the choice is checked while
         // somebody is looking. Here and not in the request handler — see the comment at
-        // _reconnectAt. We flip _connected ourselves so the branch below does not
+        // _reconnectAt. The return-to-preferred watch (PrefReturnTick) comes in the same
+        // way, which is why the log line says "preferred", not "new". We flip _connected ourselves so the branch below does not
         // read our own teardown as a fault and reconnect a second time; the consumer's
         // disconnect callback still fires, because from its side the link really did go.
 #ifndef LIONWIFI_NO_PREFERRED_AP
         if (_reconnectAt && (int32_t)(millis() - _reconnectAt) >= 0) // signed: survives the wrap
         {
             _reconnectAt = 0;
-            Logger.Log_P(ILogger::LvlInfo, PSTR("Re-associating to try the new preferred AP"));
+            Logger.Log_P(ILogger::LvlInfo, PSTR("Re-associating to try the preferred AP"));
             if (_connected)
             {
                 _connected = false;
@@ -2010,6 +2184,9 @@ private:
             Reconnect();
         }
 #endif // LIONWIFI_NO_PREFERRED_AP
+#ifdef LIONWIFI_PREF_RETURN
+        PrefReturnTick();
+#endif
 
         if (WiFi.status() == WL_CONNECTED)
         {
@@ -2023,6 +2200,9 @@ private:
                 // unreachable, and that does not make this one the operator's choice.
                 _prefArmed = true;
                 _prefPinned = false;
+#ifdef LIONWIFI_PREF_RETURN
+                _prefCheckAt = millis();
+#endif
                 // RSSI right at association: the single number that separates "weak link"
                 // from every other explanation. Above -65 dBm is comfortable, -75 marginal,
                 // below -80 is where handshakes start timing out.

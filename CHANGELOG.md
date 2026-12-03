@@ -3,6 +3,41 @@
 All notable changes to LionWifi are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions use semver.
 
+## 1.13.0 — 2026-12-03
+
+### Added
+- **Return to the preferred access point** (`LIONWIFI_PREF_RETURN_MIN`, default **60**
+  minutes, `0` compiles it out). The preference used to be applied at association only, so a
+  node that drifted off its pinned point — the point was away when it connected, or the SDK
+  roamed silently — stayed on the other one until some unrelated reconnect; the only way
+  back was the `return` link on `/aps`. Now, once a period, a node connected to the
+  preferred network but not to the preferred point starts an asynchronous scan (filtered by
+  BSSID on ESP32, by SSID on ESP8266) and, if the point is heard, re-associates through the
+  same deferred path `/aps` uses. No RSSI threshold. **On by default** — with nothing pinned,
+  or already on the pinned point, it is one comparison and logs nothing; every check that
+  scans logs one line, failures included. A scan running from `/aps` makes the check skip;
+  stale finished results are dropped. Skipped during an HTTP OTA. Not compiled with
+  `LIONWIFI_NO_PREFERRED_AP`.
+
+### Changed
+- The deferred re-association logs `Re-associating to try the preferred AP` (was "...the new
+  preferred AP"): the return watch goes through it too.
+- **FsBrowser: a busy filesystem on delete answers `409 filesystem busy`**, like copy and
+  rename. It used to fall through to `404`, which read as "no such file".
+- **FsBrowser: no log line per tail request** (`Sending tail …` / `Sent tail …`). A tail is
+  polled, and every poll appended a line to the very log being read. With
+  `LIONWIFI_WEB_TRACE` the timed line stays.
+
+### Fixed
+- **FsBrowser (ESP32, async server): parallel uploads corrupted each other's files.** The
+  file handle and the result flag were shared, so the chunks of a second upload landed in
+  the first one's file and both answered OK (a stress test: 26 of 56 checksums wrong). Now
+  one upload at a time: another request that starts an upload meanwhile writes nothing and
+  gets `409 upload refused: another upload is in progress`. The slot is freed by the owner's
+  response, by its disconnect (the partial file is closed), or taken over by a new upload
+  after 30 s without a chunk. The response follows that request's own outcome. ESP8266 and
+  the sync ESP32 server ran uploads one by one already.
+
 ## 1.12.1 — 2026-11-18
 
 ### Changed

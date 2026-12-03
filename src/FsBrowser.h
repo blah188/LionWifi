@@ -359,6 +359,18 @@ private:
     // records the outcome here, and the route's onRequest handler — which runs after the
     // whole body has been consumed — turns it into a redirect/500.
     bool _uploadOk = false;
+#if defined(ESP32) && !defined(NO_ASYNC_WEB_SERVER)
+    // The async server runs uploads IN PARALLEL, while the file handle and _uploadOk above
+    // exist once: the chunks of a second upload used to land in the first one's file, and
+    // both answered OK. So one upload at a time: the request that owns the slot is the only
+    // one written, the others are refused with a 409. The pointer is only ever COMPARED,
+    // never dereferenced — after a takeover it may be stale, and that is harmless.
+    // The slot is freed by the owner's response, by its disconnect, or — as a backstop for
+    // a release that never came — taken over after UPLOAD_STALE_MS without a chunk.
+    AsyncWebServerRequest *_uploadOwner = nullptr;
+    uint32_t _uploadLastMs = 0;
+    static constexpr uint32_t UPLOAD_STALE_MS = 30000;
+#endif
 
 public:
     // `server` is the consumer's web server (type varies by platform/build).
@@ -552,8 +564,8 @@ public:
         response->addHeader(F("X-File-Size"), String(fsize));
         response->addHeader(F("X-Tail-From"), String(pos));
         request->send(response);
-        Logger.Log_P(ILogger::LvlDebug, PSTR("Sending tail %s(%s), %lu bytes from %lu of %lu"), name, sd ? "Sd" : "SP",
-                     (unsigned long)len, (unsigned long)pos, (unsigned long)fsize);
+        // No log line here: a tail is POLLED, and every poll used to append a line to the
+        // very log being read — a page left open fed the log (and the FS lock) by itself.
     }
 
     // Always true = "a response is queued", errors included. The result travels up through
@@ -775,13 +787,10 @@ public:
             }
             dataFile.close();
             Logger.UnlockFsSemaphore();
-#ifdef LIONWIFI_WEB_TRACE
+#ifdef LIONWIFI_WEB_TRACE // only when tracing: a polled tail must not feed its own log
             Logger.Log_P(ILogger::LvlDebug, PSTR("Sent tail %s(%s), %u bytes from %lu in %lu ms (%u chunks)"),
                          name, sd ? "Sd" : "SP", (unsigned)sent, (unsigned long)pos,
                          (unsigned long)(millis() - tailStart), tailChunks);
-#else
-            Logger.Log_P(ILogger::LvlDebug, PSTR("Sent tail %s(%s), %u bytes from %lu"), name, sd ? "Sd" : "SP",
-                         (unsigned)sent, (unsigned long)pos);
 #endif
             return true;
         }
@@ -993,6 +1002,16 @@ public:
                     del = true;
                 }
                 Logger.UnlockFsSemaphore();
+            }
+            else // busy is not "no such file": answer like cp/ren do, not with onNotFound's 404
+            {
+                Logger.Log_P(ILogger::LvlWarning, PSTR("Delete %s refused: filesystem busy"), name.c_str());
+#if defined(ESP32) && !defined(NO_ASYNC_WEB_SERVER)
+                request->send(409, __text_plain__F, F("Delete failed: filesystem busy, try again"));
+#else
+                _server.send(409, __text_plain__F, F("Delete failed: filesystem busy, try again"));
+#endif
+                return true;
             }
             if (!del)
                 return false;
@@ -1527,8 +1546,64 @@ public:
     }
 
 #if defined(ESP32) && !defined(NO_ASYNC_WEB_SERVER)
+    void CloseUploadFiles()
+    {
+#if defined(USE_SD_CARD) && defined(SDFAT)
+        if (_fsSdUploadFile)
+            _fsSdUploadFile.close();
+#endif
+        if (_fsUploadFile)
+            _fsUploadFile.close();
+    }
+
+    // The owner's client went away mid-upload: close the file and free the slot. After a
+    // completed upload the slot is already free (FinishUploadAsync), so this is a no-op.
+    void DropUpload(AsyncWebServerRequest *request)
+    {
+        if (request != _uploadOwner)
+            return;
+        CloseUploadFiles();
+        _uploadOwner = nullptr;
+        Logger.Log_P(ILogger::LvlWarning, PSTR("Upload aborted: client disconnected"));
+    }
+
+    // The route's onRequest: runs after the whole body, answers by THIS request's outcome.
+    void FinishUploadAsync(AsyncWebServerRequest *request, bool sd)
+    {
+        if (request != _uploadOwner) // refused (or a POST without a file part)
+        {
+            request->send(409, __text_plain__F, F("409: upload refused: another upload is in progress"));
+            return;
+        }
+        _uploadOwner = nullptr; // free for the next upload
+        if (_uploadOk)
+            request->redirect(sd ? F("/sd/ls") : F("/spiffs/ls"));
+        else
+            request->send(500, __text_plain__F, F("500: upload failed"));
+    }
+
     void HandleFileUpload(bool sd, AsyncWebServerRequest *request, const String &filename, size_t index, uint8_t *data, size_t len, bool final)
     {
+        if (!index && request != _uploadOwner) // first chunk: claim the slot
+        {
+            if (_uploadOwner)
+            {
+                uint32_t silent = millis() - _uploadLastMs;
+                if (silent < UPLOAD_STALE_MS)
+                {
+                    Logger.Log_P(ILogger::LvlWarning, PSTR("Upload %s refused: another upload in progress"), filename.c_str());
+                    return;
+                }
+                Logger.Log_P(ILogger::LvlWarning, PSTR("Upload %s takes over: previous one silent for %lu ms"),
+                             filename.c_str(), (unsigned long)silent);
+                CloseUploadFiles();
+            }
+            _uploadOwner = request;
+            request->onDisconnect([this, request]() { DropUpload(request); });
+        }
+        if (request != _uploadOwner) // the rest of a refused upload
+            return;
+        _uploadLastMs = millis();
         if (!index) // first chunk: open the destination file
         {
             _uploadOk = false;
@@ -1738,7 +1813,7 @@ public:
         _server.on(
             "/sd/ls", HTTP_POST,
             // onRequest runs after the upload: turn the recorded outcome into a response.
-            [this](AsyncWebServerRequest *request) { if (_uploadOk) request->redirect(F("/sd/ls")); else request->send(500, __text_plain__F, F("500: upload failed")); },
+            [this](AsyncWebServerRequest *request) { FinishUploadAsync(request, true); },
             [this](AsyncWebServerRequest *request, const String &filename, size_t index, uint8_t *data, size_t len, bool final) { HandleFileUpload(true, request, filename, index, data, len, final); } // Receive and save the file
         );
 #else
@@ -1772,7 +1847,7 @@ public:
         _server.on(
             "/spiffs/ls", HTTP_POST,
             // onRequest runs after the upload: turn the recorded outcome into a response.
-            [this](AsyncWebServerRequest *request) { if (_uploadOk) request->redirect(F("/spiffs/ls")); else request->send(500, __text_plain__F, F("500: upload failed")); },
+            [this](AsyncWebServerRequest *request) { FinishUploadAsync(request, false); },
             [this](AsyncWebServerRequest *request, const String &filename, size_t index, uint8_t *data, size_t len, bool final) { HandleFileUpload(false, request, filename, index, data, len, final); } // Receive and save the file
         );
         _server.serveStatic("/favicon.ico", LIONWIFI_FS, "/favicon.ico");

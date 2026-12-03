@@ -170,6 +170,7 @@ Override via `build_flags`. The full list lives in the header banner of
 | `LIONWIFI_GARP_INTERVAL_MS` | `0` (off) | Broadcast a gratuitous ARP on association and every N ms, so the whole L2 domain learns which access point we are on. Also logs a silent roam. `120000` is a sane value |
 | `LIONWIFI_PREFERRED_AP_FILE` | `/wifi_ap.cfg` | Where the operator's preferred access point is stored (see `/aps`). Runtime choice, not a build flag — moving a node must not mean recompiling it |
 | `LIONWIFI_AP_SWITCH_DELAY_MS` | `500` | Grace period between answering `/aps/set` and actually re-associating, so the answer reaches the browser first |
+| `LIONWIFI_PREF_RETURN_MIN` | `60` | Every N minutes a node sitting on ANOTHER point of the preferred network scans the air and goes back if the preferred point is heard. Silent and free with nothing pinned. `0` = compiled out. Needs the preferred-AP storage |
 | `LIONWIFI_NO_AP_PAGE` | off | Drop `/aps` (the scan and ~2 KB of markup). The file, `/aps/set`, `/aps/clear` and the C++ API stay |
 | `LIONWIFI_NO_PREFERRED_AP` | off | Drop the file and the endpoints too (implies the above). Aiming at a BSSID via `SetPreferredAp()` is always compiled in |
 | `LIONWIFI_AP_NAMES` | off | Labels for access points, shown next to the BSSID on `/aps`, in the status line and in the connect/roam log lines. One string: `-D LIONWIFI_AP_NAMES=\"aa:bb:cc:dd:ee:ff=Hub;11:22:33:44:55:66=Main\"`. No spaces, no `;`/`=` inside names, ASCII. Lives in PROGMEM — no DRAM on the ESP8266 |
@@ -289,6 +290,25 @@ and reloads itself five seconds later; if the node needs longer than that, refre
 more. An attempt aimed at a point that does not answer falls back to the normal rule and
 is retried after the next successful connect, so a point that has gone away costs one
 timeout, not every retry.
+
+**Returning to the preferred point** (`LIONWIFI_PREF_RETURN_MIN`, default 60). The
+preference is applied at association only, and a node can end up elsewhere with a working
+link — the point was away when it connected, or the SDK roamed on its own — after which no
+reconnect ever comes to bring it back. So once a period a node that sits on another point
+of the preferred network scans the air (asynchronously, filtered: by BSSID on ESP32, by
+SSID on ESP8266) and re-associates if the preferred point is heard; no RSSI threshold, since
+a point is pinned by hand exactly because loud is not the same as fast. Nothing pinned, or
+already on the pinned point: one comparison, no scan, no log. Every check that does scan
+logs one line, failures included:
+
+```
+Preferred AP 50:ff:20:d0:dd:ea (Hub) is back (RSSI -58), leaving 04:bf:6d:42:6e:88 (Main)
+Preferred AP 50:ff:20:d0:dd:ea (Hub) not in the air, staying on 04:bf:6d:42:6e:88 (Main)
+Preferred AP 50:ff:20:d0:dd:ea (Hub) check skipped: scan busy
+```
+
+A sweep started from `/aps` is left alone (that check is skipped); finished results nobody
+came back for are dropped. Skipped while an HTTP OTA is running. `0` compiles it out.
 
 ## SD cards
 
